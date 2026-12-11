@@ -12,8 +12,38 @@ type Revision = { number: number; body: string; createdAt: string; state: '草�
 type Handover = { id: string; materialId: string; revision: number; desk: Desk; state: '待领取' | '已领取' | '已办结' | '已退回'; createdAt: string; receipt?: Receipt }
 type Receipt = { materialTitle: string; body: string; kind: MaterialKind; revision: number; source?: Source; receivedAt: string; resolution?: string }
 type Event = { id: string; at: string; action: string; target: string; desk?: Desk }
-export type ReceiptCheck = { id: string; title: string; revision: number; result: '相符' | '有出入'; note: string; checkedAt: string }
-type Ledger = { version: 1; materials: Material[]; handovers: Handover[]; events: Event[]; checks: ReceiptCheck[] }
+export type ReceiptCheck = { id: string; title: string; revision: number; result: '相符' | '有出入'; note: string; checkedAt: string; handoverId?: string; recheckId?: string }
+// 一次未完成的回执复核可以沿原事项交给下一班复点。原件只有在本次复核里
+// 确实读取到东台的真实内部回执后才算确认，未确认时先挂起为“待补原件”。
+export type RecheckState = '待补原件' | '可承接' | '已承接' | '已登记'
+export type Recheck = {
+  id: string
+  materialTitle: string
+  revision: number
+  body: string
+  note: string
+  state: RecheckState
+  originalConfirmed: boolean
+  handoverId?: string
+  desk?: Desk
+  result?: ReceiptCheck['result']
+  resolution?: string
+  acceptedAt?: string
+  checkedAt?: string
+  createdAt: string
+}
+// 回执复核页里尚未提交的说明按原事项留存，换文件时不会串到别的材料上。
+export type ReceiptDraft = {
+  id: string
+  handoverId?: string
+  materialTitle: string
+  revision: number
+  body: string
+  receivedAt: string
+  note: string
+  updatedAt: string
+}
+type Ledger = { version: 1; materials: Material[]; handovers: Handover[]; events: Event[]; checks: ReceiptCheck[]; rechecks: Recheck[]; receiptDrafts: ReceiptDraft[] }
 
 const storageKey = 'inject-filter-desk:handover:v1'
 const now = () => new Date().toISOString()
@@ -21,13 +51,15 @@ const id = () => globalThis.crypto?.randomUUID?.() ?? `local-${Date.now()}-${Mat
 
 export function readLedger(): Ledger {
   const data = localStorage.getItem(storageKey)
-  if (!data) return { version: 1, materials: [], handovers: [], events: [], checks: [] }
+  if (!data) return { version: 1, materials: [], handovers: [], events: [], checks: [], rechecks: [], receiptDrafts: [] }
   const loaded = JSON.parse(data) as Partial<Ledger>
   if (loaded.version !== 1 || !Array.isArray(loaded.materials) || !Array.isArray(loaded.handovers) || !Array.isArray(loaded.events)) {
     throw new Error('交接台账格式无法读取')
   }
   return { version: 1, materials: loaded.materials, handovers: loaded.handovers, events: loaded.events,
-    checks: Array.isArray(loaded.checks) ? loaded.checks : [] }
+    checks: Array.isArray(loaded.checks) ? loaded.checks : [],
+    rechecks: Array.isArray(loaded.rechecks) ? loaded.rechecks : [],
+    receiptDrafts: Array.isArray(loaded.receiptDrafts) ? loaded.receiptDrafts : [] }
 }
 
 function update<T>(operation: (ledger: Ledger) => T): T {
@@ -154,11 +186,123 @@ export function internalReceipt(ledger: Ledger, key: string) {
   return { version: 1, ...handover }
 }
 
-export function recordReceiptCheck(title: string, revision: number, result: ReceiptCheck['result'], note: string) {
+// 按“事项”定位说明草稿：优先用回执里的交接 id，其次用回执正文特征。
+// 换了一份别的回执时不会命中东台的草稿，也就不会把东台的文字带过去。
+export function receiptDraftOf(ledger: Ledger, doc: { handoverId?: string; materialTitle: string; revision: number; receivedAt: string }) {
+  if (doc.handoverId) return ledger.receiptDrafts.find(r => r.handoverId === doc.handoverId)
+  return ledger.receiptDrafts.find(r => !r.handoverId && r.materialTitle === doc.materialTitle
+    && r.revision === doc.revision && r.receivedAt === doc.receivedAt)
+}
+
+export function saveReceiptDraft(doc: { handoverId?: string; materialTitle: string; revision: number; body: string; receivedAt: string }, note: string) {
+  const text = note.trim()
+  if (text.length > 300) throw new Error('核对说明须为 1 至 300 字符')
+  return update(ledger => {
+    let draft = receiptDraftOf(ledger, doc)
+    if (!text) {
+      if (draft) ledger.receiptDrafts = ledger.receiptDrafts.filter(r => r.id !== draft!.id)
+      return
+    }
+    if (!draft) {
+      draft = { id: id(), handoverId: doc.handoverId, materialTitle: doc.materialTitle, revision: doc.revision,
+        body: doc.body, receivedAt: doc.receivedAt, note: text, updatedAt: now() }
+      ledger.receiptDrafts.push(draft)
+    } else {
+      draft.note = text
+      draft.updatedAt = now()
+    }
+    return draft.id
+  })
+}
+
+// 原事项的说明交给下一班复点：原件已在本次复核读取到真实内部回执时可承接，
+// 否则先登记为待补原件。两种情况都保留原来的已完成核对，不新增核对结论。
+export function createRecheck(input: { materialTitle: string; revision: number; body: string; note: string; originalConfirmed: boolean; handoverId?: string; desk?: Desk }) {
+  const explanation = input.note.trim()
+  if (!explanation || explanation.length > 300) throw new Error('复点说明须为 1 至 300 字符')
+  return update(ledger => {
+    const duplicated = ledger.rechecks.some(r => r.state !== '已登记' && (
+      (input.handoverId && r.handoverId === input.handoverId)
+      || (r.materialTitle === input.materialTitle && r.revision === input.revision && r.body === input.body)))
+    if (duplicated) throw new Error('这笔复点已经交班，请在交接核对继续办理')
+    const item: Recheck = {
+      id: id(), materialTitle: input.materialTitle, revision: input.revision, body: input.body,
+      note: explanation, state: input.originalConfirmed ? '可承接' : '待补原件',
+      originalConfirmed: input.originalConfirmed, createdAt: now(),
+    }
+    if (input.handoverId) item.handoverId = input.handoverId
+    if (input.desk) item.desk = input.desk
+    ledger.rechecks.push(item)
+    append(ledger, item.originalConfirmed ? '登记可承接复点' : '登记待补原件复点', item.id, input.desk)
+    return item.id
+  })
+}
+
+export function supplyRecheckOriginal(key: string, doc: { materialTitle: string; revision: number; body: string; handoverId?: string }) {
+  return update(ledger => {
+    const item = ledger.rechecks.find(r => r.id === key)
+    if (!item) throw new Error('没有找到此复点')
+    if (item.state !== '待补原件') throw new Error('此复点当前不需要补原件')
+    if (item.materialTitle !== doc.materialTitle || item.revision !== doc.revision || item.body !== doc.body) {
+      throw new Error('补交的文件与这笔复点的原件不一致')
+    }
+    if (doc.handoverId && item.handoverId && doc.handoverId !== item.handoverId) {
+      throw new Error('补交的文件与这笔复点的原件不一致')
+    }
+    item.originalConfirmed = true
+    item.state = '可承接'
+    append(ledger, '补齐复点原件', key)
+  })
+}
+
+export function acceptRecheck(key: string, desk?: Desk) {
+  return update(ledger => {
+    const item = ledger.rechecks.find(r => r.id === key)
+    if (!item) throw new Error('没有找到此复点')
+    if (!item.originalConfirmed || item.state === '待补原件') throw new Error('原件未确认，不能承接此复点')
+    if (item.state === '已承接') throw new Error('此复点已经承接')
+    if (item.state === '已登记') throw new Error('此复点已经登记结果')
+    item.state = '已承接'
+    item.acceptedAt = now()
+    append(ledger, '承接复点', key, desk ?? item.desk)
+  })
+}
+
+// 复点的结论只在承接之后登记一次，并且不能替代或重复生成原来的已完成核对。
+export function resolveRecheck(key: string, result: ReceiptCheck['result'], note: string, desk?: Desk) {
+  const explanation = note.trim()
+  if (!explanation || explanation.length > 300) throw new Error('复核结论说明须为 1 至 300 字符')
+  return update(ledger => {
+    const item = ledger.rechecks.find(r => r.id === key)
+    if (!item) throw new Error('没有找到此复点')
+    if (!item.originalConfirmed || item.state === '待补原件') throw new Error('原件未确认，不能登记结果')
+    if (item.state === '已登记') throw new Error('此复点已经登记结果')
+    if (item.state !== '已承接') throw new Error('需先承接这笔复点才能登记结果')
+    item.state = '已登记'
+    item.result = result
+    item.resolution = explanation
+    item.checkedAt = now()
+    const check: ReceiptCheck = { id: id(), title: item.materialTitle, revision: item.revision, result,
+      note: explanation, checkedAt: item.checkedAt, recheckId: item.id }
+    if (item.handoverId) check.handoverId = item.handoverId
+    ledger.checks.push(check)
+    append(ledger, `复点复核${result}`, item.id, desk ?? item.desk)
+    return check.id
+  })
+}
+
+export function hasOpenRecheck(ledger: Ledger, handoverId: string) {
+  return ledger.rechecks.some(r => r.handoverId === handoverId && r.state !== '已登记')
+}
+
+export function recordReceiptCheck(title: string, revision: number, result: ReceiptCheck['result'], note: string,
+  extra?: { handoverId?: string; recheckId?: string }) {
   const explanation = note.trim()
   if (!explanation || explanation.length > 300) throw new Error('核对说明须为 1 至 300 字符')
   return update(ledger => {
-    const item = { id: id(), title, revision, result, note: explanation, checkedAt: now() }
+    const item: ReceiptCheck = { id: id(), title, revision, result, note: explanation, checkedAt: now() }
+    if (extra?.handoverId) item.handoverId = extra.handoverId
+    if (extra?.recheckId) item.recheckId = extra.recheckId
     ledger.checks.push(item)
     append(ledger, `回执核对${result}`, item.id)
     return item.id

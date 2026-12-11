@@ -270,3 +270,12 @@ h2 {
 .handover-card { margin: .75rem 0; padding: .85rem; border: 1px solid var(--border, #d8e0e5); border-radius: .5rem; }
 .handover-card h3, .handover-card h4 { margin-block: 0 .5rem; }
 .handover-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 回执复核页：打开区固定占位，换错文件时下面的内容不会整块跳动。 */
+.review-slot { display: grid; gap: .6rem; margin-top: .75rem; }
+.review-slot > .handover-card { margin-block: 0; }
+.review-empty { min-height: 9.5rem; }
+/* 提示与报错占用固定高度，出现/消失不会推动复核历史。 */
+.review-status { min-height: 3rem; }
+.review-status p { margin: 0; }
+.hint-text { color: var(--muted); font-size: 13px; margin: .35rem 0; }
+.review-history { margin-top: .5rem; }

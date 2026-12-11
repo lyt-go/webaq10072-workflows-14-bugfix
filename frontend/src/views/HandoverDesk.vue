@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { internalReceipt, receivingDesks, receiveHandover, resolveHandover, type Desk } from '@/handover/ledger'
+import { hasOpenRecheck, internalReceipt, receivingDesks, receiveHandover, resolveHandover, type Desk } from '@/handover/ledger'
 import { useLedger } from '@/handover/useLedger'
 
 const { ledger, notice, error, run } = useLedger()
@@ -40,9 +40,10 @@ async function exportReceipt() {
         <p class="handover-body">{{ active.receipt.body }}</p>
         <p v-if="active.receipt.source">来源 {{ active.receipt.source.title }} · {{ active.receipt.source.state }}</p>
         <p v-if="active.receipt.resolution">办理说明 {{ active.receipt.resolution }}</p>
+        <p v-if="hasOpenRecheck(ledger, active.id)" class="hint-text">这笔事项已有复点在交接核对中办理，结果由复点登记一次，不要在这里重复提交。</p>
         <button class="btn" @click="exportReceipt">下载内部回执</button>
       </template>
-      <div v-if="active.state === '已领取'" class="handover-form">
+      <div v-if="active.state === '已领取' && !hasOpenRecheck(ledger, active.id)" class="handover-form">
         <label>办理说明 <input v-model="explanation" maxlength="300" /></label>
         <div><button class="btn primary" @click="resolve('已办结')">办结交接</button><button class="btn" @click="resolve('已退回')">退回交接</button></div>
       </div>
